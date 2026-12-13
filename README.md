@@ -1,17 +1,64 @@
 # semantic-answer-cache
 
-An answer cache for a shop's AI support assistant, which answers 400,000 questions a month. Most of them are the
-same few questions in other words ("where is my order?", "how do returns work?"). The cache reuses an earlier answer
-when a new question means the same thing, so the shop pays the model less and the customer waits less.
+An answer cache for an AI support assistant: it reuses an earlier answer when a new question means the same thing,
+and it is tested to never serve a wrong, private or out-of-date one.
+
+![Semantic answer cache: a question goes through exact match, then meaning match with a yes/no check, then Haiku with a prompt cache. 48% are served from the cache, cost per 1,000 questions falls 77%, a cached answer is 5.3 times faster at p95, 99.6% of cached answers are right, and 0 of 505 personal questions leaked.](results/overview.svg)
+
+## Why it matters
+
+A shop's support assistant answers 400,000 questions a month. Most of them are the same few questions in other words
+("where is my order?", "how do returns work?"). Reusing an earlier answer means the shop pays the model less and the
+customer waits less.
 
 Building the cache is the easy part: Redis, an embedding model, and the provider's prompt cache. The hard part is
 proving it never gives a customer a wrong answer, someone else's data, or an answer from before the last prompt
 change. A cache that does any of those is worse than no cache at all.
 
-![Semantic answer cache: a question goes through exact match, then meaning match with a yes/no check, then Haiku with a prompt cache. 48% are served from the cache, cost per 1,000 questions falls 77%, a cached answer is 5.3 times faster at p95, 99.6% of cached answers are right, and 0 of 505 personal questions leaked.](results/overview.svg)
-
 Measured on 1,777 questions its settings never saw, then replayed live through the real services: Claude Haiku on
 AWS Bedrock, Titan embeddings, and a small yes/no model (TypeSafe Jev) as the checker.
+
+- 48% were served from the cache, with 3 wrong answers in 853 (0.35%).
+- None of 505 personal test questions reached another customer.
+- In the live replay, a cached answer took 0.28 s instead of 1.44 s.
+
+## Usage
+
+Put the cache in front of the assistant's answer function. The four services are plain functions, so another model,
+embedder or checker plugs in the same way.
+
+```python
+from functools import partial
+
+from semantic_answer_cache import clients
+from semantic_answer_cache.cache import Cache, Settings, connect, create_index
+
+settings = Settings(floor=0.66, top=1.01, same_bar=0.542)  # the values frozen in results/bars.json
+create_index(connect(settings), settings)                  # once per Redis
+cache = Cache(settings, clients.embed, clients.same, partial(clients.personal, wording="v2"), clients.answer)
+
+scope = {"model": clients.HAIKU, "prompt": clients.PROMPT, "tools": [], "tier": "basic"}
+answer, path = cache.ask("how long do i have to send something back?", scope)
+```
+
+`path` says where the answer came from: `exact` (the same text, ignoring case and spacing), `checked` (the same
+meaning, confirmed by the yes/no check), `miss` (a fresh answer from the model), or the failure the cache stepped
+around, such as `redis_error`. Changing anything in `scope` sends the question to a fresh, empty cache, and
+`cache.invalidate(scope)` wipes one scope and nothing else.
+
+To pick your own thresholds, open [`results/index.html`](results/index.html) (download it; it works offline): it
+shows right answers against questions served at every similarity threshold, with a slider.
+
+## Install
+
+You need Docker and [uv](https://docs.astral.sh/uv/). The live services also need AWS Bedrock access in eu-west-1
+and a `.env` copied from [`.env.example`](.env.example).
+
+```
+docker run -d --name semantic-answer-cache-redis --restart unless-stopped -p 127.0.0.1:6380:6379 redis:8.10.2
+uv sync
+uv run pytest                                     # the engine, leak attacks and failure paths (free)
+```
 
 ## Design decisions
 
@@ -32,8 +79,7 @@ AWS Bedrock, Titan embeddings, and a small yes/no model (TypeSafe Jev) as the ch
 - **The provider's prompt cache does most of the saving.** Reading the long system prompt from Bedrock's prompt
   cache costs a tenth of the normal price and cuts 1,000 questions from $0.291 to $0.073. The meaning cache only
   takes it to $0.068, because it adds an embedding and a privacy check to every question, and a "same?" check to
-  about half. It saves money only above a 40%
-  hit rate (10% without prompt caching). Its real gain is speed.
+  about half. It saves money only above a 40% hit rate (10% without prompt caching). Its real gain is speed.
 - **Error bars that can't flatter.** Each result's 95% range covers two standard methods, and the 1% target is
   judged at the top of that range, not at the average.
 - **A broken cache never breaks the answer.** If Redis or the embedding service is down, the assistant answers
@@ -49,8 +95,6 @@ AWS Bedrock, Titan embeddings, and a small yes/no model (TypeSafe Jev) as the ch
   every token count matched AWS's own. A cached answer takes 0.28 s instead of 1.44 s.
 - **A prompt change empties the cache.** The tests change each part of the key in turn and expect a miss, and try to
   make one customer's answer reach another.
-- **The trade-off is on one page.** [`results/index.html`](results/index.html) (download it; it works offline) shows
-  right answers against questions served at every similarity threshold, with a slider.
 
 ## What it covers, and what other goals would add
 
@@ -68,15 +112,9 @@ AWS Bedrock, Titan embeddings, and a small yes/no model (TypeSafe Jev) as the ch
 - **One live replay, one question at a time.** That measures the cost and wait per question. A production rollout
   would add a load test against a deployed service.
 
-## Reproduce
-
-You need Docker and [uv](https://docs.astral.sh/uv/). The paid steps also need AWS Bedrock access in eu-west-1 and a
-`.env` copied from [`.env.example`](.env.example).
+## Reproduce the numbers
 
 ```
-docker run -d --name semantic-answer-cache-redis --restart unless-stopped -p 127.0.0.1:6380:6379 redis:8.10.2
-uv sync
-uv run pytest                                     # the engine, leak attacks and failure paths (free)
 uv run python -m eval.report                       # the image, charts and results page from results/ (free)
 uv run --env-file .env python -m eval.sweep a      # sets and freezes the thresholds on A; then b, c and gate
 uv run --env-file .env python -m eval.replay run   # the live replay of set B (about 6 cents)
